@@ -53,9 +53,17 @@ Commands:
     --changed               Build packages with git changes vs HEAD
     --no-git                Skip *-git / pkgver() packages (in --outdated, only if already in REPO_DIR)
     -k, --keep-going        Continue building remaining packages if one fails
-    --no-sign               Do not pass --sign to makepkg
+    --no-chroot             Build directly on host instead of the x86_64 chroot
+    --no-chroot-update      Skip updating the chroot before building
+    --no-verify             Skip post-build baseline x86_64 ISA verification
+    --no-sign               Do not sign built packages
     --no-db                 Skip running repo-add
     -n, --dry-run           Show what would be built without building
+
+  chroot <action>           Manage the clean baseline x86_64 build chroot
+    init                    Initialize CHROOT_DIR/root with baseline x86_64 packages
+    update                  Sync chroot configs and run pacman -Syu inside chroot
+    rebuild                 Delete and recreate the x86_64 chroot from scratch
 
   list [--aur|--custom]     List all available packages
   add-aur <pkg>             Add https://aur.archlinux.org/<pkg>.git under Aur/<pkg>
@@ -64,8 +72,9 @@ Commands:
 
 Configuration:
   Defaults live in repo.conf; create repo.local.conf (gitignored) for local overrides.
-  Current REPO_DIR:  ${REPO_DIR}
-  Current BUILD_DIR: ${BUILD_DIR}
+  Current REPO_DIR:   ${REPO_DIR}
+  Current BUILD_DIR:  ${BUILD_DIR}
+  Current USE_CHROOT: ${USE_CHROOT} (${CHROOT_DIR})
 EOF
 }
 
@@ -339,10 +348,144 @@ cmd_status() {
     log_info "Summary: ${total} total | ${outdated} missing/outdated | ${uptodate} up-to-date (${skipped_git} git skipped) | ${failed} errors"
 }
 
+# Resolve GPG key ID from repo.conf or ~/.makepkg.conf
+resolve_gpgkey() {
+    if [[ -n "${GPGKEY:-}" ]]; then
+        printf '%s\n' "$GPGKEY"
+        return 0
+    fi
+    local user_conf="${XDG_CONFIG_HOME:-${HOME}/.config}/pacman/makepkg.conf"
+    local f val=""
+    for f in "${HOME}/.makepkg.conf" "$user_conf"; do
+        if [[ -f "$f" ]]; then
+            val="$(bash -c 'source "$1" 2>/dev/null; printf "%s" "${GPGKEY:-}"' _ "$f")"
+            if [[ -n "$val" ]]; then
+                printf '%s\n' "$val"
+                return 0
+            fi
+        fi
+    done
+    return 0
+}
+
+ensure_devtools() {
+    local bin
+    for bin in mkarchroot arch-nspawn makechrootpkg; do
+        command -v "$bin" >/dev/null 2>&1 || die "Missing '${bin}' (install with: sudo pacman -S devtools)"
+    done
+}
+
+chroot_init() {
+    ensure_devtools
+    [[ -f "$CHROOT_PACMAN_CONF" ]] || die "Missing CHROOT_PACMAN_CONF: ${CHROOT_PACMAN_CONF}"
+    [[ -f "$CHROOT_MAKEPKG_CONF" ]] || die "Missing CHROOT_MAKEPKG_CONF: ${CHROOT_MAKEPKG_CONF}"
+
+    if [[ -d "${CHROOT_DIR}/root" ]]; then
+        log_ok "Chroot already exists: ${CHROOT_DIR}/root"
+        return 0
+    fi
+
+    log_info "Initializing clean baseline x86_64 chroot at ${CHROOT_DIR}/root..."
+    mkdir -p "$CHROOT_DIR"
+    setarch x86_64 mkarchroot \
+        -C "$CHROOT_PACMAN_CONF" \
+        -M "$CHROOT_MAKEPKG_CONF" \
+        "${CHROOT_DIR}/root" \
+        base-devel multilib-devel
+    log_ok "Baseline x86_64 chroot initialized."
+}
+
+chroot_update() {
+    ensure_devtools
+    if [[ ! -d "${CHROOT_DIR}/root" ]]; then
+        chroot_init
+        return 0
+    fi
+
+    log_info "Syncing chroot configs and updating ${CHROOT_DIR}/root..."
+    setarch x86_64 arch-nspawn \
+        -C "$CHROOT_PACMAN_CONF" \
+        -M "$CHROOT_MAKEPKG_CONF" \
+        "${CHROOT_DIR}/root" \
+        pacman -Syu --noconfirm
+    log_ok "Chroot updated."
+}
+
+chroot_rebuild() {
+    ensure_devtools
+    if [[ -d "$CHROOT_DIR" ]]; then
+        log_info "Removing existing chroot at ${CHROOT_DIR}..."
+        sudo rm -rf -- "$CHROOT_DIR"
+    fi
+    chroot_init
+}
+
+cmd_chroot() {
+    local action="${1:-}"
+    case "$action" in
+        init)    chroot_init ;;
+        update)  chroot_update ;;
+        rebuild) chroot_rebuild ;;
+        *)       die "Usage: $(basename "$0") chroot <init|update|rebuild>" ;;
+    esac
+}
+
+# Verify a built package archive has no x86-64-v2/v3/v4 ISA requirements.
+verify_package_isa() {
+    local pkgfile="$1"
+    local size
+    size="$(stat -c %s "$pkgfile" 2>/dev/null || echo 0)"
+    # Skip multi-hundred-MB upstream binary repackages
+    if (( size > 524288000 )); then
+        log_info "Skipping ISA scan for large package ($(basename "$pkgfile"), $((size / 1048576)) MB)"
+        return 0
+    fi
+
+    local tmpdir
+    tmpdir="$(mktemp -d -t sr-isa-XXXXXX)"
+    local bad=0
+    bsdtar -xf "$pkgfile" -C "$tmpdir" 2>/dev/null || {
+        rm -rf -- "$tmpdir"
+        return 0
+    }
+
+    local f notes needed used rel
+    while IFS= read -r -d '' f; do
+        [[ -L "$f" || ! -f "$f" ]] && continue
+        # Fast ELF magic check
+        [[ "$(head -c 4 "$f" 2>/dev/null | od -An -tx1 | tr -d ' \n')" == "7f454c46" ]] || continue
+        notes="$(readelf -n "$f" 2>/dev/null || true)"
+        needed="$(printf '%s\n' "$notes" | grep -E 'x86 ISA needed:' || true)"
+        used="$(printf '%s\n' "$notes" | grep -E 'x86 ISA used:' || true)"
+        rel="${f#"${tmpdir}/"}"
+        if printf '%s\n' "$needed" | grep -qE 'x86-64-v[234]'; then
+            log_err "ISA violation in $(basename "$pkgfile"): ${rel} -> ${needed##*x86 ISA needed: }"
+            bad=1
+        elif printf '%s\n' "$used" | grep -qE 'x86-64-v4'; then
+            log_warn "AVX-512 (x86-64-v4) instructions detected in $(basename "$pkgfile"): ${rel} (verify runtime CPUID/target_clones dispatch)"
+        fi
+    done < <(find "$tmpdir" -type f -print0)
+
+    rm -rf -- "$tmpdir"
+    return "$bad"
+}
+
+sign_package_file() {
+    local pkgfile="$1"
+    local gpgkey="$2"
+    local -a gpg_args=(--detach-sign --use-agent --no-armor --yes)
+    [[ -n "$gpgkey" ]] && gpg_args+=(--local-user "$gpgkey")
+    rm -f -- "${pkgfile}.sig"
+    gpg "${gpg_args[@]}" "$pkgfile"
+}
+
 build_one_package() {
     local pkg_rel="$1"
     local dry_run="$2"
-    shift 2
+    local use_chroot="$3"
+    local do_sign="$4"
+    local do_verify="$5"
+    shift 5
     local -a makepkg_flags=("$@")
 
     local src_dir="${ROOT_DIR}/${pkg_rel}"
@@ -350,19 +493,32 @@ build_one_package() {
     local work_dir="${BUILD_DIR}/${slug}"
 
     if [[ "$dry_run" -eq 1 ]]; then
-        log_info "[DRY-RUN] Would build ${pkg_rel} in ${work_dir} -> ${REPO_DIR}"
+        local mode="host"
+        [[ "$use_chroot" -eq 1 ]] && mode="chroot:${CHROOT_DIR}"
+        log_info "[DRY-RUN] Would build ${pkg_rel} (${mode}) in ${work_dir} -> ${REPO_DIR}"
         return 0
     fi
 
-    log_info "Building ${C_BOLD}${pkg_rel}${C_RESET}..."
+    log_info "Building ${C_BOLD}${pkg_rel}${C_RESET} ($([[ "$use_chroot" -eq 1 ]] && echo "x86_64 chroot" || echo "host"))..."
     mkdir -p "$BUILD_DIR"
     rm -rf -- "$work_dir"
     cp -a -- "$src_dir" "$work_dir"
 
-    (
-        cd "$work_dir"
-        makepkg "${makepkg_flags[@]}"
-    )
+    if [[ "$use_chroot" -eq 1 ]]; then
+        (
+            cd "$work_dir"
+            if [[ ${#CHROOT_MAKEPKG_FLAGS[@]} -gt 0 ]]; then
+                makechrootpkg -c -r "$CHROOT_DIR" -- "${CHROOT_MAKEPKG_FLAGS[@]}"
+            else
+                makechrootpkg -c -r "$CHROOT_DIR"
+            fi
+        )
+    else
+        (
+            cd "$work_dir"
+            makepkg "${makepkg_flags[@]}"
+        )
+    fi
 
     local -a built_pkgs=()
     local -a built_sigs=()
@@ -380,6 +536,27 @@ build_one_package() {
     if [[ ${#built_pkgs[@]} -eq 0 ]]; then
         log_err "No .pkg.tar.* artifacts produced for ${pkg_rel}"
         return 1
+    fi
+
+    if [[ "$do_verify" -eq 1 ]]; then
+        for f in "${built_pkgs[@]}"; do
+            if ! verify_package_isa "$f"; then
+                log_err "Refusing to deploy ${pkg_rel}: failed baseline x86_64 ISA check (use --no-verify to override)"
+                return 1
+            fi
+        done
+    fi
+
+    # Sign on the host when built in chroot (chroot has no access to host GPG agent)
+    if [[ "$use_chroot" -eq 1 && "$do_sign" -eq 1 ]]; then
+        local gpgkey
+        gpgkey="$(resolve_gpgkey)"
+        built_sigs=()
+        for f in "${built_pkgs[@]}"; do
+            log_info "Signing $(basename "$f")..."
+            sign_package_file "$f" "$gpgkey"
+            built_sigs+=("${f}.sig")
+        done
     fi
 
     [[ -d "$REPO_DIR" ]] || die "REPO_DIR does not exist: ${REPO_DIR}"
@@ -411,22 +588,28 @@ cmd_build() {
     local no_sign=0
     local no_db=0
     local dry_run=0
+    local use_chroot="${USE_CHROOT:-1}"
+    local chroot_auto_update="${CHROOT_AUTO_UPDATE:-1}"
+    local do_verify="${VERIFY_X86_64:-1}"
     local -a raw_targets=()
 
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --all)          scope="all" ;;
-            --aur)          scope="aur" ;;
-            --custom)       scope="custom" ;;
-            --outdated)     mode_outdated=1 ;;
-            --changed)      mode_changed=1 ;;
-            --no-git)       no_git=1 ;;
-            -k|--keep-going) keep_going=1 ;;
-            --no-sign)      no_sign=1 ;;
-            --no-db)        no_db=1 ;;
-            -n|--dry-run)   dry_run=1 ;;
-            -*)             die "Unknown option for build: $1" ;;
-            *)              raw_targets+=("$1") ;;
+            --all)              scope="all" ;;
+            --aur)              scope="aur" ;;
+            --custom)           scope="custom" ;;
+            --outdated)         mode_outdated=1 ;;
+            --changed)          mode_changed=1 ;;
+            --no-git)           no_git=1 ;;
+            -k|--keep-going)    keep_going=1 ;;
+            --no-chroot)        use_chroot=0 ;;
+            --no-chroot-update) chroot_auto_update=0 ;;
+            --no-verify)        do_verify=0 ;;
+            --no-sign)          no_sign=1 ;;
+            --no-db)            no_db=1 ;;
+            -n|--dry-run)       dry_run=1 ;;
+            -*)                 die "Unknown option for build: $1" ;;
+            *)                  raw_targets+=("$1") ;;
         esac
         shift
     done
@@ -502,22 +685,33 @@ cmd_build() {
     fi
 
     local -a effective_flags=()
+    local do_sign=0
     local fl
     for fl in "${MAKEPKG_FLAGS[@]}"; do
-        if [[ "$no_sign" -eq 1 && "$fl" == "--sign" ]]; then
-            continue
+        if [[ "$fl" == "--sign" ]]; then
+            [[ "$no_sign" -eq 0 ]] && do_sign=1
+            [[ "$no_sign" -eq 1 ]] && continue
         fi
         effective_flags+=("$fl")
     done
 
     log_info "Packages queued (${#targets[@]}): ${targets[*]}"
 
+    if [[ "$dry_run" -eq 0 && "$use_chroot" -eq 1 ]]; then
+        ensure_devtools
+        if [[ ! -d "${CHROOT_DIR}/root" ]]; then
+            chroot_init
+        elif [[ "$chroot_auto_update" -eq 1 ]]; then
+            chroot_update
+        fi
+    fi
+
     COPIED_REPO_PKGS=()
     local -a succeeded=()
     local -a failed=()
 
     for pkg in "${targets[@]}"; do
-        if build_one_package "$pkg" "$dry_run" "${effective_flags[@]}"; then
+        if build_one_package "$pkg" "$dry_run" "$use_chroot" "$do_sign" "$do_verify" "${effective_flags[@]}"; then
             succeeded+=("$pkg")
         else
             failed+=("$pkg")
@@ -640,6 +834,7 @@ main() {
         update)       cmd_update "$@" ;;
         status|check) cmd_status "$@" ;;
         build)        cmd_build "$@" ;;
+        chroot)       cmd_chroot "$@" ;;
         list)         cmd_list "$@" ;;
         add-aur)      cmd_add_aur "$@" ;;
         remove-aur)   cmd_remove_aur "$@" ;;
